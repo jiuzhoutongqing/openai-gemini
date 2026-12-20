@@ -3,7 +3,7 @@ import { Buffer } from "node:buffer";
 export default {
   async fetch (request) {
     if (request.method === "OPTIONS") {
-      return handleOPTIONS();
+      return handleOPTIONS(request);
     }
     const errHandler = (err) => {
       console.error(err);
@@ -54,12 +54,16 @@ const fixCors = ({ headers, status, statusText }) => {
   return { headers, status, statusText };
 };
 
-const handleOPTIONS = async () => {
+const handleOPTIONS = async (request) => {
+  const reqHeaders = request?.headers?.get("Access-Control-Request-Headers");
   return new Response(null, {
+    status: 204,
     headers: {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "*",
-      "Access-Control-Allow-Headers": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers":
+        reqHeaders || "*, Authorization, Content-Type, x-goog-api-key",
+      "Access-Control-Max-Age": "86400",
     }
   });
 };
