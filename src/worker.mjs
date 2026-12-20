@@ -176,7 +176,7 @@ async function handleCompletions (req, apiKey) {
     /^gemini-(2\.5|3|4|helium|argon|neon|carbon|hydrogen|flash-latest|pro-latest)/.test(model) &&
     !/(embedding|tts|image|live|aqa)/i.test(model);
 
-  let body = await transformRequest(req, isLevelBased, supportsThoughts);
+  let body = await transformRequest(req, isLevelBased, supportsThoughts, model);
   const extra = req.extra_body?.google;
   if (extra) {
     if (extra.safety_settings) {
@@ -532,7 +532,7 @@ const transformTools = (req) => {
   return { tools, tool_config };
 };
 
-const transformRequest = async (req, isLevelBased, supportsThoughts) => ({
+const transformRequest = async (req, isLevelBased, supportsThoughts, model) => ({
   ...await transformMessages(req.messages),
   safetySettings,
   generationConfig: transformConfig(req, isLevelBased, supportsThoughts),
