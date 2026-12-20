@@ -292,11 +292,20 @@ const thinkingBudgetMap = {
   high: 24576,
   xhigh: 32768,
 };
-const thinkingLevelMap = {
-  none: "minimal",
-  xhigh: "high",
+const normalizeThinkingLevel = (effort, model = "") => {
+  let lvl = String(effort).toLowerCase();
+  if (lvl === "none") lvl = "minimal";
+  // 不支持 minimal 的模型自动抬升至 low，避免 HTTP 400
+  if (lvl === "minimal" && /^gemini-(4-(hydrogen|carbon|argon|neon)|3\.8-flash)/.test(model)) {
+    lvl = "low";
+  }
+  // 仅 helium / 4-hydrogen / 4-neon 保留 xhigh，其余模型降至 high 防 400
+  if (lvl === "xhigh" && !/^gemini-(helium|4-hydrogen|4-neon)/.test(model)) {
+    lvl = "high";
+  }
+  return lvl;
 };
-const transformConfig = (req, isLevelBased, supportsThoughts) => {
+const transformConfig = (req, isLevelBased, supportsThoughts, model = "") => {
   let cfg = {};
   for (let key in req) {
     const matchedKey = fieldsMap[key];
@@ -327,7 +336,7 @@ const transformConfig = (req, isLevelBased, supportsThoughts) => {
   if (req.reasoning_effort) {
     cfg.thinkingConfig =
       isLevelBased
-        ? { thinkingLevel: thinkingLevelMap[req.reasoning_effort] ?? req.reasoning_effort }
+        ? { thinkingLevel: normalizeThinkingLevel(req.reasoning_effort, model) }
         : { thinkingBudget: thinkingBudgetMap[req.reasoning_effort] };
   }
   // 默认开启思考摘要返回，使前端可实时显示当前思考步骤标题与完整思考过程
@@ -535,7 +544,7 @@ const transformTools = (req) => {
 const transformRequest = async (req, isLevelBased, supportsThoughts, model) => ({
   ...await transformMessages(req.messages),
   safetySettings,
-  generationConfig: transformConfig(req, isLevelBased, supportsThoughts),
+  generationConfig: transformConfig(req, isLevelBased, supportsThoughts, model),
   ...transformTools(req),
 });
 
