@@ -51,6 +51,8 @@ class HttpError extends Error {
 const fixCors = ({ headers, status, statusText }) => {
   headers = new Headers(headers);
   headers.set("Access-Control-Allow-Origin", "*");
+  headers.delete("content-encoding");
+  headers.delete("content-length");
   return { headers, status, statusText };
 };
 
