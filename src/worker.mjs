@@ -12,6 +12,11 @@ export default {
     try {
       const auth = request.headers.get("Authorization");
       const apiKey = auth?.split(" ")[1];
+      const origin = request.headers.get("Origin") || "";
+      const isGeologyWord =
+        origin === "https://word.20202024.cc" ||
+        /^https:\/\/word-gpt-plus.*\.vercel\.app$/i.test(origin);
+
       const assert = (success) => {
         if (!success) {
           throw new HttpError("The specified HTTP method is not allowed for the requested resource", 400);
@@ -21,7 +26,7 @@ export default {
       switch (true) {
         case pathname.endsWith("/chat/completions"):
           assert(request.method === "POST");
-          return handleCompletions(await request.json(), apiKey)
+          return handleCompletions(await request.json(), apiKey, isGeologyWord)
             .catch(errHandler);
         case pathname.endsWith("/embeddings"):
           assert(request.method === "POST");
@@ -148,7 +153,7 @@ async function handleEmbeddings (req, apiKey) {
 }
 
 const DEFAULT_MODEL = "gemini-flash-latest";
-async function handleCompletions (req, apiKey) {
+async function handleCompletions (req, apiKey, isGeologyWord = false) {
   let model = req.model;
   switch (true) {
     case typeof model !== "string":
@@ -171,12 +176,22 @@ async function handleCompletions (req, apiKey) {
 
   // 兼容 Gemini 3 / Gemini 4 / Helium / Argon / Neon / Carbon / Hydrogen
   const isLevelBased = /^gemini-(3|4|helium|argon|neon|carbon|hydrogen)/.test(model);
-  // 仅为支持思考摘要的模型自动开启 includeThoughts（排除 2.0/gemma/embedding/tts/image/live/aqa 防 400）
-  const supportsThoughts =
+  const modelSupportsThoughts =
     /^gemini-(2\.5|3|4|helium|argon|neon|carbon|hydrogen|flash-latest|pro-latest)/.test(model) &&
     !/(embedding|tts|image|live|aqa)/i.test(model);
 
-  let body = await transformRequest(req, isLevelBased, supportsThoughts, model);
+  // 智能分流：仅 Word Geology 默认开启思考摘要；Chatbox 等第三方客户端仅在显式请求时开启
+  const hasExplicitReasoning = Boolean(req.reasoning_effort && req.reasoning_effort !== "none");
+  const hasExplicitInclude = req.extra_body?.google?.thinking_config?.includeThoughts === true;
+  const wantThoughts =
+    modelSupportsThoughts &&
+    req.reasoning_effort !== "none" &&
+    (isGeologyWord || hasExplicitReasoning || hasExplicitInclude);
+
+  // Word Geology 使用 <thought> 标签；Chatbox 等其他客户端使用标准 reasoning_content 字段
+  const thoughtMode = isGeologyWord ? "tag" : "field";
+
+  let body = await transformRequest(req, isLevelBased, wantThoughts, model);
   const extra = req.extra_body?.google;
   if (extra) {
     if (extra.safety_settings) {
@@ -221,6 +236,7 @@ async function handleCompletions (req, apiKey) {
           flush: toOpenAiStreamFlush,
           streamIncludeUsage: req.stream_options?.include_usage,
           model, id, last: [],
+          thoughtMode,
           shared,
         }))
         .pipeThrough(new TextEncoderStream());
@@ -235,7 +251,7 @@ async function handleCompletions (req, apiKey) {
         console.error("Error parsing response:", err);
         return new Response(body, fixCors(response));
       }
-      body = processCompletionsResponse(body, model, id);
+      body = processCompletionsResponse(body, model, id, thoughtMode);
     }
   }
   return new Response(body, fixCors(response));
@@ -295,17 +311,15 @@ const thinkingBudgetMap = {
 const normalizeThinkingLevel = (effort, model = "") => {
   let lvl = String(effort).toLowerCase();
   if (lvl === "none") lvl = "minimal";
-  // 不支持 minimal 的模型自动抬升至 low，避免 HTTP 400
   if (lvl === "minimal" && /^gemini-(4-(hydrogen|carbon|argon|neon)|3\.8-flash)/.test(model)) {
     lvl = "low";
   }
-  // 仅 helium / 4-hydrogen / 4-neon 保留 xhigh，其余模型降至 high 防 400
   if (lvl === "xhigh" && !/^gemini-(helium|4-hydrogen|4-neon)/.test(model)) {
     lvl = "high";
   }
   return lvl;
 };
-const transformConfig = (req, isLevelBased, supportsThoughts, model = "") => {
+const transformConfig = (req, isLevelBased, wantThoughts, model = "") => {
   let cfg = {};
   for (let key in req) {
     const matchedKey = fieldsMap[key];
@@ -339,8 +353,7 @@ const transformConfig = (req, isLevelBased, supportsThoughts, model = "") => {
         ? { thinkingLevel: normalizeThinkingLevel(req.reasoning_effort, model) }
         : { thinkingBudget: thinkingBudgetMap[req.reasoning_effort] };
   }
-  // 默认开启思考摘要返回，使前端可实时显示当前思考步骤标题与完整思考过程
-  if (supportsThoughts && req.reasoning_effort !== "none") {
+  if (wantThoughts) {
     cfg.thinkingConfig = {
       ...(cfg.thinkingConfig ?? {}),
       includeThoughts: true,
@@ -541,10 +554,10 @@ const transformTools = (req) => {
   return { tools, tool_config };
 };
 
-const transformRequest = async (req, isLevelBased, supportsThoughts, model) => ({
+const transformRequest = async (req, isLevelBased, wantThoughts, model) => ({
   ...await transformMessages(req.messages),
   safetySettings,
-  generationConfig: transformConfig(req, isLevelBased, supportsThoughts, model),
+  generationConfig: transformConfig(req, isLevelBased, wantThoughts, model),
   ...transformTools(req),
 });
 
@@ -562,8 +575,12 @@ const reasonsMap = {
 };
 const SEP = "\n\n|>";
 function transformCandidates (key, cand) {
-  const message = { role: "assistant", content: [] };
+  const useFieldMode = this.thoughtMode === "field";
+  const message = { role: "assistant" };
+  const contentParts = [];
+  const reasoningParts = [];
   let thought_signature;
+
   for (const part of cand.content?.parts ?? []) {
     if (part.functionCall) {
       const fc = part.functionCall;
@@ -579,26 +596,35 @@ function transformCandidates (key, cand) {
         extra_content: fcSig ? { google: { thought_signature: fcSig } } : undefined,
       });
     } else if (typeof part.text === "string") {
-      const len = message.content.length;
       const isThought = Boolean(part.thought);
-      const wasThinking = Boolean(this.isThinking);
-      // 修正：避免 part.thought === false 且 this.isThinking === undefined 时误加 </thought>
-      if (isThought !== wasThinking) {
-        this.isThinking = isThought;
-        let prefix;
+      if (useFieldMode) {
+        // Chatbox / Open WebUI 等标准客户端：思考内容放入独立的 reasoning_content 字段
         if (isThought) {
-          prefix = "<thought>\n";
+          reasoningParts.push(part.text);
         } else {
-          prefix = "</thought>\n\n";
-          if (len) {
-            message.content[len - 1] = message.content[len - 1].trimEnd() + "\n";
-          }
+          contentParts.push(part.text);
         }
-        part.text = prefix + part.text;
-      } else if (len) {
-        message.content[len - 1] += isThought ? "\n\n" : SEP;
+      } else {
+        // Word Geology 插件：继续使用 <thought>...</thought> 标签
+        const len = contentParts.length;
+        const wasThinking = Boolean(this.isThinking);
+        if (isThought !== wasThinking) {
+          this.isThinking = isThought;
+          let prefix;
+          if (isThought) {
+            prefix = "<thought>\n";
+          } else {
+            prefix = "</thought>\n\n";
+            if (len) {
+              contentParts[len - 1] = contentParts[len - 1].trimEnd() + "\n";
+            }
+          }
+          part.text = prefix + part.text;
+        } else if (len) {
+          contentParts[len - 1] += isThought ? "\n\n" : SEP;
+        }
+        contentParts.push(part.text);
       }
-      message.content.push(part.text);
       if (thought_signature && part.thoughtSignature) {
         throw new Error("Unexpected multiple thoughtSignature");
       }
@@ -607,7 +633,20 @@ function transformCandidates (key, cand) {
       throw new Error("Unexpected part type: " + JSON.stringify(part, 2));
     }
   }
-  message.content = message.content.join("") ?? null;
+
+  if (useFieldMode) {
+    if (reasoningParts.length > 0) {
+      message.reasoning_content = reasoningParts.join("\n\n");
+    }
+    if (contentParts.length > 0) {
+      message.content = contentParts.join("");
+    } else if (key === "message") {
+      message.content = "";
+    }
+  } else {
+    message.content = contentParts.join("") ?? null;
+  }
+
   if (thought_signature) {
     message.extra_content = { google: { thought_signature } };
   }
@@ -658,10 +697,10 @@ const checkPromptBlock = (choices, promptFeedback, key) => {
   return true;
 };
 
-const processCompletionsResponse = (data, model, id) => {
+const processCompletionsResponse = (data, model, id, thoughtMode = "field") => {
   const obj = {
     id: data.responseId ?? id,
-    choices: data.candidates.map(transformCandidates.bind({}, "message")),
+    choices: data.candidates.map(transformCandidates.bind({ thoughtMode }, "message")),
     created: Math.floor(Date.now() / 1000),
     model: data.modelVersion ?? model,
     object: "chat.completion",
@@ -741,7 +780,11 @@ function toOpenAiStream (line, controller) {
     }));
   }
   delete cand.delta.role;
-  if ("content" in cand.delta) {
+  if (
+    "content" in cand.delta ||
+    "reasoning_content" in cand.delta ||
+    "tool_calls" in cand.delta
+  ) {
     controller.enqueue(sseline(obj));
   }
   cand.finish_reason = finish_reason;
