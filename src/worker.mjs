@@ -67,8 +67,7 @@ const handleOPTIONS = async () => {
 const BASE_URL = "https://generativelanguage.googleapis.com";
 const API_VERSION = "v1beta";
 
-// https://github.com/googleapis/js-genai/blob/main/src/_api_client.ts#L21
-const API_CLIENT = "google-genai-sdk/1.34.0"; // npm view @google/genai version
+const API_CLIENT = "google-genai-sdk/1.34.0";
 const makeHeaders = (apiKey, more) => ({
   "x-goog-api-client": API_CLIENT,
   ...(apiKey && { "x-goog-api-key": apiKey }),
@@ -157,8 +156,21 @@ async function handleCompletions (req, apiKey) {
     default:
       model = DEFAULT_MODEL;
   }
-  let isV3 = model.startsWith("gemini-3");
-  let body = await transformRequest(req, isV3);
+
+  // 先识别并剥离 :search 后缀，避免型号特性判断失误
+  const wantsSearch = model.endsWith(":search") || req.model?.includes("-search-preview");
+  if (model.endsWith(":search")) {
+    model = model.slice(0, -7);
+  }
+
+  // 兼容 Gemini 3 / Gemini 4 / Helium / Argon / Neon / Carbon / Hydrogen
+  const isLevelBased = /^gemini-(3|4|helium|argon|neon|carbon|hydrogen)/.test(model);
+  // 仅为支持思考摘要的模型自动开启 includeThoughts（排除 2.0/gemma/embedding/tts/image/live/aqa 防 400）
+  const supportsThoughts =
+    /^gemini-(2\.5|3|4|helium|argon|neon|carbon|hydrogen|flash-latest|pro-latest)/.test(model) &&
+    !/(embedding|tts|image|live|aqa)/i.test(model);
+
+  let body = await transformRequest(req, isLevelBased, supportsThoughts);
   const extra = req.extra_body?.google;
   if (extra) {
     if (extra.safety_settings) {
@@ -171,14 +183,11 @@ async function handleCompletions (req, apiKey) {
       body.generationConfig.thinkingConfig = extra.thinking_config;
     }
   }
-  switch (true) {
-    case model.endsWith(":search"):
-      model = model.slice(0,-7);
-      // eslint-disable-next-line no-fallthrough
-    case req.model?.includes("-search-preview"):
-      body.tools ??= [];
-      body.tools.push({googleSearch: {}});
+  if (wantsSearch) {
+    body.tools ??= [];
+    body.tools.push({ googleSearch: {} });
   }
+
   const TASK = req.stream ? "streamGenerateContent" : "generateContent";
   let url = `${BASE_URL}/${API_VERSION}/models/${model}:${TASK}`;
   if (req.stream) { url += "?alt=sse"; }
@@ -190,7 +199,7 @@ async function handleCompletions (req, apiKey) {
 
   body = response.body;
   if (response.ok) {
-    let id = "chatcmpl-" + generateId(); //"chatcmpl-8pMMaqXMK68B3nyDBrapTDrhkHBQK";
+    let id = "chatcmpl-" + generateId();
     const shared = {};
     if (req.stream) {
       body = response.body
@@ -218,7 +227,7 @@ async function handleCompletions (req, apiKey) {
         }
       } catch (err) {
         console.error("Error parsing response:", err);
-        return new Response(body, fixCors(response)); // output as is
+        return new Response(body, fixCors(response));
       }
       body = processCompletionsResponse(body, model, id);
     }
@@ -261,31 +270,28 @@ const fieldsMap = {
   frequency_penalty: "frequencyPenalty",
   max_completion_tokens: "maxOutputTokens",
   max_tokens: "maxOutputTokens",
-  n: "candidateCount", // not for streaming
+  n: "candidateCount",
   presence_penalty: "presencePenalty",
   seed: "seed",
   stop: "stopSequences",
   temperature: "temperature",
-  top_k: "topK", // non-standard
+  top_k: "topK",
   top_p: "topP",
 };
-//https://ai.google.dev/gemini-api/docs/openai#thinking
-//https://platform.openai.com/docs/api-reference/chat/create#chat_create-reasoning_effort
 const thinkingBudgetMap = {
   none: 0,
   minimal: 1024,
   low: 1024,
   medium: 8192,
   high: 24576,
-  xhigh: 32768, // 2.5 Pro
+  xhigh: 32768,
 };
 const thinkingLevelMap = {
   none: "minimal",
   xhigh: "high",
 };
-const transformConfig = (req, isV3) => {
+const transformConfig = (req, isLevelBased, supportsThoughts) => {
   let cfg = {};
-  //if (typeof req.stop === "string") { req.stop = [req.stop]; } // no need
   for (let key in req) {
     const matchedKey = fieldsMap[key];
     if (matchedKey) {
@@ -314,9 +320,16 @@ const transformConfig = (req, isV3) => {
   }
   if (req.reasoning_effort) {
     cfg.thinkingConfig =
-      isV3
+      isLevelBased
         ? { thinkingLevel: thinkingLevelMap[req.reasoning_effort] ?? req.reasoning_effort }
         : { thinkingBudget: thinkingBudgetMap[req.reasoning_effort] };
+  }
+  // 默认开启思考摘要返回，使前端可实时显示当前思考步骤标题与完整思考过程
+  if (supportsThoughts && req.reasoning_effort !== "none") {
+    cfg.thinkingConfig = {
+      ...(cfg.thinkingConfig ?? {}),
+      includeThoughts: true,
+    };
   }
   return cfg;
 };
@@ -395,7 +408,7 @@ const transformFnCalls = ({ tool_calls }) => {
       console.error("Error parsing function arguments:", err);
       throw new HttpError("Invalid function arguments: " + argstr, 400);
     }
-    calls[id] = {i, name};
+    calls[id] = { i, name };
     return {
       functionCall: {
         id: id.startsWith("call_") ? null : id,
@@ -413,15 +426,9 @@ const transformMsg = async ({ content, extra_content }) => {
   const thoughtSignature = extra_content?.google?.thought_signature;
   const parts = [];
   if (!Array.isArray(content)) {
-    // system, user: string
-    // assistant: string or null (Required unless tool_calls is specified.)
     parts.push({ text: content, thoughtSignature });
     return parts;
   }
-  // user:
-  // An array of content parts with a defined type.
-  // Supported options differ based on the model being used to generate the response.
-  // Can contain text, image, or audio inputs.
   for (const item of content) {
     switch (item.type) {
       case "text":
@@ -446,11 +453,11 @@ const transformMsg = async ({ content, extra_content }) => {
     if (parts.length === 1) {
       parts[0].thoughtSignature = thoughtSignature;
     } else {
-      parts.push({ text:"", thoughtSignature });
+      parts.push({ text: "", thoughtSignature });
     }
   }
   if (content.every(item => item.type === "image_url")) {
-    parts.push({ text: "" }); // to avoid "Unable to submit request because it must have a text parameter"
+    parts.push({ text: "" });
   }
   return parts;
 };
@@ -495,7 +502,6 @@ const transformMessages = async (messages) => {
       contents.unshift({ role: "user", parts: { text: " " } });
     }
   }
-  //console.info(JSON.stringify(contents, 2));
   return { system_instruction, contents };
 };
 
@@ -520,10 +526,10 @@ const transformTools = (req) => {
   return { tools, tool_config };
 };
 
-const transformRequest = async (req, isV3) => ({
+const transformRequest = async (req, isLevelBased, supportsThoughts) => ({
   ...await transformMessages(req.messages),
   safetySettings,
-  generationConfig: transformConfig(req,isV3),
+  generationConfig: transformConfig(req, isLevelBased, supportsThoughts),
   ...transformTools(req),
 });
 
@@ -533,13 +539,11 @@ const generateId = () => {
   return Array.from({ length: 29 }, randomChar).join("");
 };
 
-const reasonsMap = { //https://ai.google.dev/api/rest/v1/GenerateContentResponse#finishreason
-  //"FINISH_REASON_UNSPECIFIED": // Default value. This value is unused.
+const reasonsMap = {
   "STOP": "stop",
   "MAX_TOKENS": "length",
   "SAFETY": "content_filter",
   "RECITATION": "content_filter",
-  //"OTHER": "OTHER",
 };
 const SEP = "\n\n|>";
 function transformCandidates (key, cand) {
@@ -549,7 +553,7 @@ function transformCandidates (key, cand) {
     if (part.functionCall) {
       const fc = part.functionCall;
       message.tool_calls ??= [];
-      const thought_signature = fc.thoughtSignature;
+      const fcSig = fc.thoughtSignature;
       message.tool_calls.push({
         id: fc.id ?? "call_" + generateId(),
         type: "function",
@@ -557,26 +561,27 @@ function transformCandidates (key, cand) {
           name: fc.name,
           arguments: JSON.stringify(fc.args),
         },
-        extra_content: thought_signature ? {google: { thought_signature }} : undefined,
+        extra_content: fcSig ? { google: { thought_signature: fcSig } } : undefined,
       });
     } else if (typeof part.text === "string") {
       const len = message.content.length;
-      if (part.thought !== this.isThinking) {
-        this.isThinking = part.thought;
+      const isThought = Boolean(part.thought);
+      const wasThinking = Boolean(this.isThinking);
+      // 修正：避免 part.thought === false 且 this.isThinking === undefined 时误加 </thought>
+      if (isThought !== wasThinking) {
+        this.isThinking = isThought;
         let prefix;
-        if (part.thought) {
+        if (isThought) {
           prefix = "<thought>\n";
         } else {
           prefix = "</thought>\n\n";
           if (len) {
-            message.content[len-1] = message.content[len-1].trimEnd() + "\n";
-          } else {
-            prefix += "\n";
+            message.content[len - 1] = message.content[len - 1].trimEnd() + "\n";
           }
         }
         part.text = prefix + part.text;
       } else if (len) {
-        message.content[len-1] += SEP;
+        message.content[len - 1] += isThought ? "\n\n" : SEP;
       }
       message.content.push(part.text);
       if (thought_signature && part.thoughtSignature) {
@@ -584,19 +589,18 @@ function transformCandidates (key, cand) {
       }
       thought_signature = part.thoughtSignature;
     } else {
-      throw new Error("Unexpected part type: " + JSON.stringify(part,2));
+      throw new Error("Unexpected part type: " + JSON.stringify(part, 2));
     }
   }
   message.content = message.content.join("") ?? null;
   if (thought_signature) {
-    message.extra_content = {google: { thought_signature }};
+    message.extra_content = { google: { thought_signature } };
   }
   return {
-    index: cand.index ?? 0, // 0-index is absent in new -002 models response
+    index: cand.index ?? 0,
     [key]: message,
     logprobs: null,
     finish_reason: message.tool_calls ? "tool_calls" : reasonsMap[cand.finishReason] ?? cand.finishReason,
-    //original_finish_reason: cand.finishReason,
   };
 }
 
@@ -617,7 +621,7 @@ const transformUsage = (data) => ({
       ?.find(el => el.modality === "AUDIO")
       ?.tokenCount,
     cached_tokens: data.cacheTokensDetails
-      ?.reduce((acc,el) => acc + el.tokenCount, 0),
+      ?.reduce((acc, el) => acc + el.tokenCount, 0),
   }),
 });
 
@@ -634,7 +638,6 @@ const checkPromptBlock = (choices, promptFeedback, key) => {
       index: 0,
       [key]: null,
       finish_reason: "content_filter",
-      //original_finish_reason: data.promptFeedback.blockReason,
     });
   }
   return true;
@@ -644,13 +647,12 @@ const processCompletionsResponse = (data, model, id) => {
   const obj = {
     id: data.responseId ?? id,
     choices: data.candidates.map(transformCandidates.bind({}, "message")),
-    created: Math.floor(Date.now()/1000),
+    created: Math.floor(Date.now() / 1000),
     model: data.modelVersion ?? model,
-    //system_fingerprint: "fp_69829325d0",
     object: "chat.completion",
     usage: data.usageMetadata && transformUsage(data.usageMetadata),
   };
-  if (obj.choices.length === 0 ) {
+  if (obj.choices.length === 0) {
     checkPromptBlock(obj.choices, data.promptFeedback, "message");
   }
   return JSON.stringify(obj);
@@ -676,7 +678,7 @@ function parseStreamFlush (controller) {
 
 const delimiter = "\n\n";
 const sseline = (obj) => {
-  obj.created = Math.floor(Date.now()/1000);
+  obj.created = Math.floor(Date.now() / 1000);
   return "data: " + JSON.stringify(obj) + delimiter;
 };
 function toOpenAiStream (line, controller) {
@@ -688,8 +690,8 @@ function toOpenAiStream (line, controller) {
     }
   } catch (err) {
     console.error("Error parsing response:", err);
-    if (!this.shared.is_buffers_rest) { line =+ delimiter; }
-    controller.enqueue(line); // output as is
+    if (!this.shared.is_buffers_rest) { line += delimiter; }
+    controller.enqueue(line);
     return;
   }
   let obj;
@@ -697,9 +699,7 @@ function toOpenAiStream (line, controller) {
     obj = {
       id: data.responseId ?? this.id,
       choices: data.candidates.map(transformCandidates.bind(this, "delta")),
-      //created: Math.floor(Date.now()/1000),
       model: data.modelVersion ?? this.model,
-      //system_fingerprint: "fp_69829325d0",
       object: "chat.completion.chunk",
       usage: data.usageMetadata && this.streamIncludeUsage ? null : undefined,
     };
@@ -716,17 +716,17 @@ function toOpenAiStream (line, controller) {
   }
   console.assert(data.candidates.length === 1, "Unexpected candidates count: %d", data.candidates.length);
   const cand = obj.choices[0];
-  cand.index ??= 0; // absent in new -002 models response
+  cand.index ??= 0;
   const finish_reason = cand.finish_reason;
   cand.finish_reason = null;
-  if (!this.last[cand.index]) { // first
+  if (!this.last[cand.index]) {
     controller.enqueue(sseline({
       ...obj,
       choices: [{ ...cand, tool_calls: undefined, delta: { role: "assistant", content: "" } }],
     }));
   }
   delete cand.delta.role;
-  if ("content" in cand.delta) { // prevent empty data (e.g. when MAX_TOKENS)
+  if ("content" in cand.delta) {
     controller.enqueue(sseline(obj));
   }
   cand.finish_reason = finish_reason;
